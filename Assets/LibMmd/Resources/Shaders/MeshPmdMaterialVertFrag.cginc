@@ -28,18 +28,20 @@ struct v2f
 	float2 uv  : TEXCOORD0;
 };
 
-v2f vert( appdata_base v )
+v2f vert( appdata_full v )
 {
 	v2f o;
 	float4 pos = UnityObjectToClipPos(v.vertex);
 	float4 normal = UnityObjectToClipPos(float4(v.normal, 0.0));
 	float width = _OutlineWidth / 1024.0; //目コピ調整値(算術根拠無し)
 	float depth_offset = pos.z / 4194304.0; //僅かに奥に移動(floatの仮数部は23bitなので(1<<21)程度で割った値は丸めに入らないが非常に小さな値の筈)
-	o.pos = pos + normal * float4(width, width, 0.0, 0.0) + float4(0.0, 0.0, depth_offset, 0.0);
+	o.pos = pos + normal * float4(width, width, 0.0, 0.0) * v.color.a + float4(0.0, 0.0, depth_offset, 0.0);
 
 	return o;
 }
 half4 frag( v2f i ) : COLOR
 {
+	// Invisible outlines must not write depth and hide surfaces behind them.
+	clip(_OutlineColor.a * _Opacity - 0.00001);
 	return half4( _OutlineColor.rgb, _OutlineColor.a * _Opacity );
 }

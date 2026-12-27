@@ -29,6 +29,15 @@ Shader "MMD/Transparent/PMDMaterial-with-Outline"
 		_ToonTex("トゥーン", 2D) = "white" {}
 		_SphereAddTex("スフィア（加算）", 2D) = "black" {}
 		_SphereMulTex("スフィア（乗算）", 2D) = "white" {}
+        _TextureMul("Texture morph multiply", Vector) = (1,1,1,1)
+        _TextureAdd("Texture morph add", Vector) = (0,0,0,0)
+        _SphereTextureMul("Sphere morph multiply", Vector) = (1,1,1,1)
+        _SphereTextureAdd("Sphere morph add", Vector) = (0,0,0,0)
+        _ToonTextureMul("Toon morph multiply", Vector) = (1,1,1,1)
+        _ToonTextureAdd("Toon morph add", Vector) = (0,0,0,0)
+        _MainMorphEnabled("Main texture morph enabled", Float) = 1
+        _ToonMorphEnabled("Toon texture morph enabled", Float) = 1
+        _SphereMorphMode("Sphere morph mode", Float) = 0
 	}
 
 	SubShader
@@ -39,6 +48,7 @@ Shader "MMD/Transparent/PMDMaterial-with-Outline"
 			"Queue" = "Geometry+2"
 			"RenderType" = "Transparent"
 		}
+		// Draw both sides before writing depth.
 		
 		// Surface Shader Pass ( Back )
 		Cull Front
@@ -46,7 +56,7 @@ Shader "MMD/Transparent/PMDMaterial-with-Outline"
 		Blend SrcAlpha OneMinusSrcAlpha
 		AlphaTest Greater 0.0
 		CGPROGRAM
-		#pragma surface surf MMD keepalpha
+		#pragma surface surf MMD alpha:fade keepalpha
 		#include "MeshPmdMaterialSurface.cginc"
 		ENDCG
 		
@@ -56,11 +66,15 @@ Shader "MMD/Transparent/PMDMaterial-with-Outline"
 		Blend SrcAlpha OneMinusSrcAlpha
 		AlphaTest Greater 0.0
 		CGPROGRAM
-		#pragma surface surf MMD keepalpha
+		#pragma surface surf MMD alpha:fade keepalpha
 		#pragma multi_compile SELFSHADOW_OFF SELFSHADOW_ON
 		#include "MeshPmdMaterialSurface.cginc"
 		ENDCG
 		
+		// Preserve both sides' alpha, then occlude back-facing outlines with surface depth.
+		UsePass "Hidden/LibMMD/TransparentAlpha/DOUBLE"
+		UsePass "Hidden/LibMMD/TransparentAlpha/DEPTH_DOUBLE"
+
 		// Outline Pass
 		Pass
 		{
@@ -93,7 +107,6 @@ Shader "MMD/Transparent/PMDMaterial-with-Outline"
 			#include "MeshPmdMaterialShadowVertFrag.cginc"
 			ENDCG
 		}
-	
 	}
 
 	// Other Environment

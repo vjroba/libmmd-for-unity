@@ -16,6 +16,10 @@ namespace LibMMD.Motion
             for (var i = 0; i < model.Bones.Length; ++i)
             {
                 var name = model.Bones[i].Name;
+                if (model.Bones[i].HasIk)
+                {
+                    _ikMap.Add(new KeyValuePair<string, int>(name, i));
+                }
                 if (motion.IsBoneRegistered(name))
                 {
                     _boneMap.Add(new KeyValuePair<string, int>(name, i));
@@ -30,10 +34,14 @@ namespace LibMMD.Motion
                     _morphMap.Add(new KeyValuePair<string, int>(name, i));
                 }
             }
+            foreach (var entry in _morphMap)
+                if (HasVertexMorph(model, entry.Value, new bool[model.Morphs.Length])) _vertexMorphMap.Add(entry);
+            _vertexMorphWeights = new float[_vertexMorphMap.Count];
         }
 
         public void SeekFrame(int frame)
         {
+            ApplyIkStates(frame);
             foreach (var entry in _morphMap)
             {
                 _poser.SetMorphPose(entry.Value, _motion.GetMorphPose(entry.Key, frame));
@@ -46,29 +54,77 @@ namespace LibMMD.Motion
         
         public void SeekTime(double time)
         {
+            ApplyIkStates(time * 30.0);
             foreach (var entry in _morphMap)
             {
-                _poser.SetMorphPose(entry.Value, _motion.GetMorphPose(entry.Key, time));
+                _poser.MorphRates[entry.Value] = _motion.GetMorphWeight(entry.Key, time);
             }
             foreach (var entry in _boneMap)
             {
-                _poser.SetBonePose(entry.Value, _motion.GetBonePose(entry.Key, time));
+                _motion.GetBonePose(entry.Key, time, _sampledBonePose);
+                _poser.SetBonePose(entry.Value, _sampledBonePose);
+            }
+        }
+
+        private void ApplyIkStates(double frame)
+        {
+            foreach (var entry in _ikMap)
+            {
+                _poser.BoneImages[entry.Value].IkEnabled = _motion.GetIkEnabled(entry.Key, frame);
             }
         }
 
         public void CalculateMorphVertexOffset(MmdModel model, double time, Vector3[] output)
         {
+            InvalidateVertexMorphCache();
             if (output.Length != model.Vertices.Length)
             {
                 throw new ArgumentException("model vertex count not equals to output array length");
             }
             Array.Clear(output, 0, output.Length);
-            foreach (var entry in _morphMap)
+            foreach (var entry in _vertexMorphMap)
             {
-                var morphPose = _motion.GetMorphPose(entry.Key, time);
-                UpdateVertexOffsetByMorph(model, entry.Value, morphPose.Weight, output);
+                UpdateVertexOffsetByMorph(model, entry.Value, _motion.GetMorphWeight(entry.Key, time), output);
             }
         } 
+
+        // On true, output contains offsets. On false the caller's existing mesh/cache
+        // can be left untouched. Invalidate after modifying the output externally.
+        public bool CalculateMorphVertexOffsetIfChanged(MmdModel model, double time, Vector3[] output)
+        {
+            if (output.Length != model.Vertices.Length) throw new ArgumentException("model vertex count not equals to output array length");
+            var changed = !ReferenceEquals(_vertexMorphOutput, output);
+            for (var i = 0; i < _vertexMorphMap.Count; i++)
+            {
+                var weight = _motion.GetMorphWeight(_vertexMorphMap[i].Key, time);
+                if (weight != _vertexMorphWeights[i]) changed = true;
+                _vertexMorphWeights[i] = weight;
+            }
+            if (!changed) return false;
+            Array.Clear(output, 0, output.Length);
+            for (var i = 0; i < _vertexMorphMap.Count; i++)
+                UpdateVertexOffsetByMorph(model, _vertexMorphMap[i].Value, _vertexMorphWeights[i], output);
+            _vertexMorphOutput = output;
+            return true;
+        }
+
+        public void InvalidateVertexMorphCache()
+        {
+            _vertexMorphOutput = null;
+        }
+
+        private static bool HasVertexMorph(MmdModel model, int index, bool[] visiting)
+        {
+            if (index < 0 || index >= model.Morphs.Length || visiting[index]) return false;
+            var morph = model.Morphs[index];
+            if (morph.Type == Morph.MorphType.MorphTypeVertex) return morph.MorphDatas.Length > 0;
+            if (morph.Type != Morph.MorphType.MorphTypeGroup) return false;
+            visiting[index] = true;
+            foreach (Morph.GroupMorph data in morph.MorphDatas)
+                if (HasVertexMorph(model, data.MorphIndex, visiting)) { visiting[index] = false; return true; }
+            visiting[index] = false;
+            return false;
+        }
         
         private static void UpdateVertexOffsetByMorph(MmdModel model, int index, float rate, Vector3[] output)
         {
@@ -108,6 +164,11 @@ namespace LibMMD.Motion
 
         private readonly List<KeyValuePair<string, int>> _boneMap = new List<KeyValuePair<string, int>>();
         private readonly List<KeyValuePair<string, int>> _morphMap = new List<KeyValuePair<string, int>>();
+        private readonly List<KeyValuePair<string, int>> _ikMap = new List<KeyValuePair<string, int>>();
+        private readonly List<KeyValuePair<string, int>> _vertexMorphMap = new List<KeyValuePair<string, int>>();
+        private readonly float[] _vertexMorphWeights;
+        private Vector3[] _vertexMorphOutput;
+        private readonly BonePose _sampledBonePose = new BonePose();
 
         private readonly MmdMotion _motion;
         private readonly Poser _poser;

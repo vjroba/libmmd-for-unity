@@ -30,6 +30,15 @@ Shader "MMD/Transparent/PMDMaterial-with-Outline-CullBack"
 		_ToonTex("トゥーン", 2D) = "white" {}
 		_SphereAddTex("スフィア（加算）", 2D) = "black" {}
 		_SphereMulTex("スフィア（乗算）", 2D) = "white" {}
+        _TextureMul("Texture morph multiply", Vector) = (1,1,1,1)
+        _TextureAdd("Texture morph add", Vector) = (0,0,0,0)
+        _SphereTextureMul("Sphere morph multiply", Vector) = (1,1,1,1)
+        _SphereTextureAdd("Sphere morph add", Vector) = (0,0,0,0)
+        _ToonTextureMul("Toon morph multiply", Vector) = (1,1,1,1)
+        _ToonTextureAdd("Toon morph add", Vector) = (0,0,0,0)
+        _MainMorphEnabled("Main texture morph enabled", Float) = 1
+        _ToonMorphEnabled("Toon texture morph enabled", Float) = 1
+        _SphereMorphMode("Sphere morph mode", Float) = 0
 	}
 
 	SubShader
@@ -40,6 +49,7 @@ Shader "MMD/Transparent/PMDMaterial-with-Outline-CullBack"
 			"Queue" = "Geometry+2"
 			"RenderType" = "Transparent"
 		}
+		UsePass "Hidden/LibMMD/TransparentAlpha/DEPTH_CULLBACK"
 		
 		// Surface Shader Pass
 		Cull Back
@@ -47,7 +57,7 @@ Shader "MMD/Transparent/PMDMaterial-with-Outline-CullBack"
 		Blend SrcAlpha OneMinusSrcAlpha
 		AlphaTest Greater 0.0
 		CGPROGRAM
-		#pragma surface surf MMD alpha keepalpha
+		#pragma surface surf MMD alpha:fade keepalpha
 		#pragma multi_compile SELFSHADOW_OFF SELFSHADOW_ON
 		#include "MeshPmdMaterialSurface.cginc"
 		ENDCG
@@ -85,6 +95,7 @@ Shader "MMD/Transparent/PMDMaterial-with-Outline-CullBack"
 			ENDCG
 		}
 	
+		UsePass "Hidden/LibMMD/TransparentAlpha/CULLBACK"
 	}
 
 	// Other Environment

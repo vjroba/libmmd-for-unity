@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -9,6 +9,7 @@ using LibMMD.Reader;
 using LibMMD.Unity3D.BonePose;
 using LibMMD.Util;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace LibMMD.Unity3D
 {
@@ -23,9 +24,19 @@ namespace LibMMD.Unity3D
         public delegate void MmdEventDelegate(MmdEvent mmdEvent);
         public bool AutoPhysicsStepLength = true;
         public bool Playing;
+        public AudioSource AudioTimeSource { get; set; }
+        // Optional external media clock (e.g. a VideoPlayer, whose AudioSource
+        // need not expose an AudioClip). Physics/pose calculation stays intact.
+        public Func<double> PlaybackTimeSource { get; set; }
         public int PhysicsCacheFrameSize = 300;
         public PhysicsModeEnum PhysicsMode = PhysicsModeEnum.Bullet;
         public float PhysicsFps = 120.0f;
+        [Tooltip("Evaluate PMX SDEF vertices with CPU correction while retaining Unity skinning.")]
+        public bool EnableSdef = true;
+        private SdefSkinning _sdefSkinning;
+        private UvMorphUpdater _uvMorphUpdater;
+        private MmdMotion _uvMotion;
+        private bool _poseOnlyMorphs;
         
         public MmdEventDelegate OnMmdEvent { get; set; }
 
@@ -36,6 +47,7 @@ namespace LibMMD.Unity3D
 
         public string ModelPath { get; private set; }
         public string MotionPath { get; private set; }
+        public double MotionDuration { get { return _motion == null ? 0 : _motion.Length / 30.0; } }
         public string BonePoseFilePath { get; private set; }
 
         public MmdGameObject()
@@ -57,12 +69,15 @@ namespace LibMMD.Unity3D
         private MotionPlayer _motionPlayer;
         private double _playTime;
         private List<List<int>> _partIndexes;
+        private MaterialUvRegion[] _partUvRegions;
         private List<Vector3[]> _partMorphVertexCache;
         private MaterialLoader _materialLoader;
         private readonly ModelReadConfig _modelReadConfig = new ModelReadConfig {GlobalToonPath = ""};
         private double _restStepTime;
         private UnityEngine.Material[] _materials;
+        private MaterialOpacityMorph _materialOpacityMorph;
         private BonePosePreCalculator _bonePosePreCalculator;
+        private BonePoseImage[] _displayPoseBuffer;
         private Vector3[] _morphVertexCache;
         private BonePoseFileStorage _bonePoseFileStorage;
 
@@ -123,12 +138,14 @@ namespace LibMMD.Unity3D
 
             Utils.ClearAllTransformChild(transform);
             _bones = CreateBones(gameObject);
+            _boneTransforms = null;
             if (PhysicsMode == PhysicsModeEnum.Unity)
             {
                 CreateUnityPhysicsCompoments();
             }
 
             _morphVertexCache = new Vector3[_model.Vertices.Length];
+            for (var i = 0; i < _morphVertexCache.Length; i++) _morphVertexCache[i] = _model.Vertices[i].Coordinate;
             if (Mesh != null)
             {
                 LoadMaterials();
@@ -152,7 +169,32 @@ namespace LibMMD.Unity3D
             _playTime = 0.0;
             RestartBonePoseCalculation(0.0f, 1 / PhysicsFps);
             UpdateBones();
+            InitializeSdef();
+            InitializeUvMorphs();
             return true;
+        }
+
+        private void InitializeUvMorphs()
+        {
+            _uvMorphUpdater = null;
+            _uvMotion = _motion;
+            _poseOnlyMorphs = false;
+            if (_model.ExtraUvNumber == 0 && !_model.Morphs.Any(m =>
+                m.Type >= Morph.MorphType.MorphTypeUv && m.Type <= Morph.MorphType.MorphTypeExtUv4)) return;
+            _uvMorphUpdater = new UvMorphUpdater(_model);
+            if (Mesh != null) _uvMorphUpdater.Attach(Mesh);
+            else for (var i = 0; i < PartMeshes.Count; i++) _uvMorphUpdater.Attach(PartMeshes[i], _partIndexes[i]);
+            _uvMorphUpdater.Update(_motion, 0, true);
+        }
+
+        private void InitializeSdef()
+        {
+            _sdefSkinning = null;
+            if (!_model.Vertices.Any(v => v.SkinningOperator.Type == SkinningOperator.SkinningType.SkinningSdef)) return;
+            _sdefSkinning = new SdefSkinning(_model, transform, _bones.Select(b => b.transform).ToArray());
+            if (Mesh != null) _sdefSkinning.Attach(Mesh);
+            else for (var i = 0; i < PartMeshes.Count; i++) _sdefSkinning.Attach(PartMeshes[i], _partIndexes[i]);
+            _sdefSkinning.Update(_morphVertexCache, true, EnableSdef);
         }
 
         private void RestartBonePoseCalculation(double startTimePos, double stepLength)
@@ -194,10 +236,6 @@ namespace LibMMD.Unity3D
 
         private void StopBonePoseCalculation()
         {
-            if (PhysicsMode != PhysicsModeEnum.Bullet)
-            {
-                return;
-            }
             if (_bonePosePreCalculator != null)
             {
                 _bonePosePreCalculator.Stop();
@@ -207,6 +245,7 @@ namespace LibMMD.Unity3D
 
         public void LoadMotion(string path)
         {
+            _timelinePhysicsActive = false;
             if (_model == null)
             {
                 throw new InvalidOperationException("model not loaded yet");
@@ -214,6 +253,10 @@ namespace LibMMD.Unity3D
             ReleaseBonePoseFile();
             MotionPath = path;
             var hasMotionData = LoadMotionKernal(path);
+            _uvMotion = _motion;
+            _poseOnlyMorphs = false;
+            // Shaders depend on which material morphs this motion animates.
+            if (_materials != null) UpdateMaterialsConfig(_materials, _config);
             _playTime = 0.0;
             UpdateBones();
             UpdateMesh(_playTime);
@@ -228,6 +271,8 @@ namespace LibMMD.Unity3D
             MotionPath = path;
             ReleaseBonePoseFile();
             var pose = VpdReader.Read(path);
+            _uvMotion = null;
+            _poseOnlyMorphs = true;
             _playTime = 0.0;
             UpdateBones();
             ResetMesh();
@@ -244,6 +289,10 @@ namespace LibMMD.Unity3D
             }
             ReleaseBonePoseFile();
             _bonePoseFileStorage = new BonePoseFileStorage(_model, path);
+            _uvMotion = null;
+            _poseOnlyMorphs = true;
+            if (_uvMorphUpdater != null) _uvMorphUpdater.Update(null, 0, true);
+            ApplyMaterialOpacity(_materials, 0);
             StopBonePoseCalculation();
         }
 
@@ -261,14 +310,33 @@ namespace LibMMD.Unity3D
             set { SetMotionPos(value); }
         }
 
+        private static readonly int OpacityId = Shader.PropertyToID("_Opacity");
+        private static readonly int OutlineColorId = Shader.PropertyToID("_OutlineColor");
+        private float _nextSlowLogTime;
+        private int _slowPoseCount;
+
         private void Update()
         {
             if (!Playing)
             {
+                if (_sdefSkinning != null) _sdefSkinning.Update(_morphVertexCache, false, EnableSdef);
                 return;
             }
+            UpdatePlayback();
+        }
+
+        private void UpdatePlayback()
+        {
             var deltaTime = Time.deltaTime;
-            _playTime += deltaTime;
+            if (PlaybackTimeSource != null) _playTime = SmoothMediaTime(Math.Max(0, PlaybackTimeSource()), deltaTime);
+            else if (AudioTimeSource != null && AudioTimeSource.clip != null)
+            {
+                if (AudioTimeSource.isPlaying) _playTime = SmoothMediaTime(AudioTimeSource.time, deltaTime);
+            }
+            else
+            {
+                _playTime += deltaTime;
+            }
             if (_bonePoseFileStorage != null)
             {
                 var poses = _bonePoseFileStorage.GetBonePose(_playTime);
@@ -302,22 +370,39 @@ namespace LibMMD.Unity3D
             }
         }
 
+        // Smooths audio/video clocks that advance in audio-buffer steps.
+        public bool SmoothMediaClock = true;
+        private readonly MediaClockSmoother _mediaClock = new MediaClockSmoother();
+
+        private double SmoothMediaTime(double mediaTime, double deltaTime)
+        {
+            _mediaClock.Enabled = SmoothMediaClock;
+            return _mediaClock.Update(mediaTime, deltaTime);
+        }
+
         private void OnDestroy()
         {
+            Dispose();
+        }
+
+        // Edit-mode generated objects do not reliably receive MonoBehaviour
+        // destruction callbacks. Owners must release native physics explicitly.
+        public void Dispose()
+        {
             Release();
+            ReleasePreviousMaterials();
+            ReleasePreviousMeshes();
         }
 
         private void CreatePartObjects()
         {
             var partMeshes = PartMeshes;
             LoadMaterials();
-            var modelRootTransform = new GameObject("Model").transform;
             for (var i = 0; i < partMeshes.Count; i++)
             {
                 var part = newMeshPart("Part" + i);
                 part.GetComponent<MeshFilter>().mesh = partMeshes[i];
                 var skinnedMeshRenderer = part.GetComponent<SkinnedMeshRenderer>();
-                skinnedMeshRenderer.rootBone = modelRootTransform;
                 skinnedMeshRenderer.material = _materials[i];
                 part.transform.SetParent(transform, false);
                 BuildBindpose(partMeshes[i], skinnedMeshRenderer, false);
@@ -336,7 +421,6 @@ namespace LibMMD.Unity3D
         {
             ReleasePreviousMaterials();
             _materials = LoadMaterials(_config);
-            ReorderRender(_materials);
         }
 
         private void ReleasePreviousMaterials()
@@ -347,14 +431,16 @@ namespace LibMMD.Unity3D
             }
             foreach (var mat in _materials)
             {
-                Destroy(mat);
+                Utils.DestroyObject(mat);
             }
+            _materials = null;
         }
 
         private void DoLoadModel(string filePath)
         {
             Debug.LogFormat("start load model {0}", filePath);
             _model = ModelReader.LoadMmdModel(filePath, _modelReadConfig);
+            _materialOpacityMorph = new MaterialOpacityMorph(_model);
             Release();
             var directoryInfo = new FileInfo(filePath).Directory;
             if (directoryInfo == null)
@@ -364,35 +450,43 @@ namespace LibMMD.Unity3D
             var relativePath = directoryInfo.FullName;
             _materialLoader = new MaterialLoader(new TextureLoader(relativePath, DefaultMaxTextureSize));
             var vertCount = _model.Vertices.Length;
-            if (vertCount <= 65535)
+            // One mesh with 32-bit indices instead of one SkinnedMeshRenderer per
+            // material: splitting multiplies skinning, bounds and morph uploads.
+            var mesh = new Mesh
             {
-                var mesh = new Mesh
-                {
-                    vertices = new Vector3[vertCount],
-                    normals = new Vector3[vertCount]
-                };
-                var triangleCount = _model.TriangleIndexes.Length / 3;
-                var triangles = _model.TriangleIndexes;
-                FillSubMesh(mesh, triangleCount, triangles);
-                var uv = ExtratUv(_model.Vertices);
-                var uvVec = new Vector2[vertCount];
-                Utils.MmdUvToUnityUv(uv, uvVec);
-                mesh.uv = uvVec;
-                mesh.boneWeights = _model.Vertices.Select(x => ConvertBoneWeight(x.SkinningOperator)).ToArray();
-                ReleasePreviousMeshes();
-                Mesh = mesh;
-                mesh.RecalculateBounds();
-                _partIndexes = null;
-            }
-            else
+                indexFormat = vertCount > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16,
+                vertices = new Vector3[vertCount],
+                normals = new Vector3[vertCount]
+            };
+            mesh.MarkDynamic(); // Vertex morphs rewrite positions during playback.
+            var triangleCount = _model.TriangleIndexes.Length / 3;
+            var triangles = _model.TriangleIndexes;
+            FillSubMesh(mesh, triangleCount, triangles);
+            var uv = ExtratUv(_model.Vertices);
+            var uvVec = new Vector2[vertCount];
+            Utils.MmdUvToUnityUv(uv, uvVec);
+            mesh.uv = uvVec;
+            mesh.boneWeights = _model.Vertices.Select(x => ConvertBoneWeight(x.SkinningOperator)).ToArray();
+            ReleasePreviousMeshes();
+            Mesh = mesh;
+            mesh.RecalculateBounds();
+            _partIndexes = null;
+            _partUvRegions = new MaterialUvRegion[_model.Parts.Length];
+            // A rest-pose UV region is insufficient when a UV morph can move
+            // the material into transparent texels elsewhere in its atlas.
+            var movingUv = new bool[vertCount];
+            foreach (var morph in _model.Morphs)
+                if (morph.Type == Morph.MorphType.MorphTypeUv)
+                    foreach (Morph.UvMorph data in morph.MorphDatas)
+                        if (data.VertexIndex >= 0 && data.VertexIndex < vertCount && data.Offset != Vector4.zero)
+                            movingUv[data.VertexIndex] = true;
+            for (var i = 0; i < _model.Parts.Length; i++)
             {
-                var triangleCount = _model.TriangleIndexes.Length / 3;
-                var triangles = _model.TriangleIndexes;
-                var uv = ExtratUv(_model.Vertices);
-                ;
-                var uvVec = new Vector2[vertCount];
-                Utils.MmdUvToUnityUv(uv, uvVec);
-                FillPartMeshes(triangleCount, triangles, uv);
+                var part = _model.Parts[i];
+                var changesUv = false;
+                for (var j = part.BaseShift; j < part.BaseShift + part.TriangleIndexNum; j++)
+                    if (movingUv[triangles[j]]) { changesUv = true; break; }
+                if (!changesUv) _partUvRegions[i] = new MaterialUvRegion(uvVec, triangles, part.BaseShift, part.TriangleIndexNum);
             }
             _poser = new Poser(_model);
             _physicsReactor = new BulletPyhsicsReactor();
@@ -414,12 +508,15 @@ namespace LibMMD.Unity3D
 
         public UnityEngine.Material[] LoadMaterials(MmdUnityConfig config)
         {
+            if (_materialOpacityMorph == null) _materialOpacityMorph = new MaterialOpacityMorph(_model);
+            var animated = _materialOpacityMorph.GetAnimated(_motion);
             var ret = new UnityEngine.Material[_model.Parts.Length];
             for (var i = 0; i < _model.Parts.Length; i++)
             {
-                ret[i] = _materialLoader.LoadMaterial(_model.Parts[i].Material, config);
+                ret[i] = _materialLoader.LoadMaterial(_model.Parts[i].Material, config, animated[i], PartUvRegion(i));
                 //Debug.LogFormat("material {0} render queue {1}", i, ret[i].renderQueue);
             }
+            ReorderRender(ret);
             return ret;
         }
 
@@ -434,10 +531,21 @@ namespace LibMMD.Unity3D
                 throw new ArgumentException(
                     "UpdateMaterialsConfig: material count should be equal to model part count");
             }
+            var animated = _materialOpacityMorph != null ? _materialOpacityMorph.GetAnimated(_motion) : null;
             for (var i = 0; i < _model.Parts.Length; i++)
             {
-                _materialLoader.RefreshMaterialConfig(_model.Parts[i].Material, config, materials[i]);
+                _materialLoader.RefreshMaterialConfig(_model.Parts[i].Material, config, materials[i],
+                    animated != null && animated[i], PartUvRegion(i));
             }
+            // Assigning a new shader resets its custom render queue.
+            ReorderRender(materials);
+            _appliedAlphaFor = null; // ConfigMaterial rewrote _Opacity and _OutlineColor.
+            ApplyMaterialOpacity(materials, _playTime);
+        }
+
+        private MaterialUvRegion PartUvRegion(int index)
+        {
+            return _partUvRegions != null && index < _partUvRegions.Length ? _partUvRegions[index] : null;
         }
 
         private void FillSubMesh(Mesh mesh, int triangleCount, int[] triangles)
@@ -455,75 +563,19 @@ namespace LibMMD.Unity3D
             }
         }
 
-        private void FillPartMeshes(int triangleCount, int[] triangles, float[] uv)
-        {
-            ReleasePreviousMeshes();
-            var nPart = _model.Parts.Length;
-
-            PartMeshes = new List<Mesh>();
-            _partIndexes = new List<List<int>>();
-            for (var i = 0; i < nPart; i++)
-            {
-                var modelPart = _model.Parts[i];
-                if ((modelPart.BaseShift + modelPart.TriangleIndexNum) / 3 > triangleCount)
-                {
-                    Debug.LogError("too many triangles in model part " + i);
-                    continue;
-                }
-                var thisPartIndex = new List<int>();
-                Dictionary<int, int> vertMap = GetVertMap(triangles, modelPart.BaseShift,
-                    modelPart.TriangleIndexNum,
-                    thisPartIndex);
-                var meshTriangles =
-                    GetPartTriangles(triangles, modelPart.BaseShift, modelPart.TriangleIndexNum, vertMap);
-                var mesh = new Mesh();
-                mesh.vertices = new Vector3[thisPartIndex.Count];
-                mesh.normals = new Vector3[thisPartIndex.Count];
-                mesh.triangles = meshTriangles.ToArray();
-                mesh.uv = PickupUv(uv, thisPartIndex);
-                PartMeshes.Add(mesh);
-                _partIndexes.Add(thisPartIndex);
-            }
-        }
-
         private void ReleasePreviousMeshes()
         {
             if (PartMeshes != null)
             {
                 foreach (var mesh in PartMeshes)
                 {
-                    Destroy(mesh);
+                    Utils.DestroyObject(mesh);
                 }
                 PartMeshes = null;
             }
             if (Mesh == null) return;
-            Destroy(Mesh);
+            Utils.DestroyObject(Mesh);
             Mesh = null;
-        }
-
-        private static Dictionary<int, int> GetVertMap(int[] triangles, int fromIndex, int size, List<int> indexList)
-        {
-            var ret = new Dictionary<int, int>();
-            indexList.Clear();
-            for (var i = fromIndex; i < fromIndex + size; i++)
-            {
-                var src = triangles[i];
-                if (ret.ContainsKey(src)) continue;
-                ret.Add(src, indexList.Count);
-                indexList.Add(src);
-            }
-            return ret;
-        }
-
-        private static List<int> GetPartTriangles(int[] triangles, int fromIndex, int size,
-            Dictionary<int, int> vertMap)
-        {
-            var ret = new List<int>(size);
-            for (var i = fromIndex; i < fromIndex + size; i++)
-            {
-                ret.Add(vertMap[triangles[i]]);
-            }
-            return ret;
         }
 
         private bool LoadMotionKernal(string filePath)
@@ -623,55 +675,120 @@ namespace LibMMD.Unity3D
                 return false;
             }
             bool notCalculatedYet;
-            var poses = _bonePosePreCalculator.Take(timePos, out notCalculatedYet, out poseTime);
+            if (_displayPoseBuffer == null || _displayPoseBuffer.Length != _bones.Length)
+                _displayPoseBuffer = new BonePoseImage[_bones.Length];
+            var hasPose = _bonePosePreCalculator.TryTakeInterpolatedInto(timePos, _displayPoseBuffer, out notCalculatedYet, out poseTime);
             if (notCalculatedYet)
             {
-                #if UNITY_EDITOR
-                Debug.LogFormat("pose calculation too slow");
-                #endif
+                // A per-frame Debug.Log is expensive in the editor and makes a
+                // slow calculation slower; report at most once per second.
+                _slowPoseCount++;
+                if (Time.unscaledTime >= _nextSlowLogTime)
+                {
+                    Debug.LogFormat("pose calculation too slow ({0} frames)", _slowPoseCount);
+                    _slowPoseCount = 0;
+                    _nextSlowLogTime = Time.unscaledTime + 1f;
+                }
                 OnMmdEvent(MmdEvent.SlowPoseCalculation);
             }
-            if (poses == null)
+            if (!hasPose)
             {
                 return false;
             }
-            if (poses.Length != _bones.Length)
-            {
-                throw new ArgumentException("poses.Length != _bones.Length");
-            }
-            UpdateBonesByBonePoseImage(poses);
+            UpdateBonesByBonePoseImage(_displayPoseBuffer);
             return true;
         }
 
+        // Poses are in model space. Bones have unit scale, so the local pose is
+        // the parent-relative transform; setting it locally avoids a world-space
+        // round trip through the hierarchy for every bone.
         private void UpdateBonesByBonePoseImage(BonePoseImage[] poses)
         {
-            var trans = _boneRootGameObject.transform;
-
-            for (var i = 0; i < _bones.Length; ++i)
+            if (_boneTransforms == null || _boneTransforms.Length != _bones.Length) CacheBoneTransforms();
+            for (var i = 0; i < _boneTransforms.Length; ++i)
             {
-                _bones[i].transform.position = trans.TransformPoint(poses[i].Position);
-                _bones[i].transform.rotation = trans.rotation * poses[i].Rotation;
-                _bones[i].transform.localScale = Vector3.one;
+                var pose = poses[i];
+                var parent = _boneParents[i];
+                if (parent < 0)
+                {
+                    _boneTransforms[i].SetLocalPositionAndRotation(pose.Position, pose.Rotation);
+                    continue;
+                }
+                var parentPose = poses[parent];
+                var inverse = Quaternion.Inverse(parentPose.Rotation);
+                _boneTransforms[i].SetLocalPositionAndRotation(inverse * (pose.Position - parentPose.Position),
+                    inverse * pose.Rotation);
+            }
+        }
+
+        private Transform[] _boneTransforms;
+        private int[] _boneParents;
+
+        private void CacheBoneTransforms()
+        {
+            _boneTransforms = new Transform[_bones.Length];
+            _boneParents = new int[_bones.Length];
+            for (var i = 0; i < _bones.Length; i++)
+            {
+                _boneTransforms[i] = _bones[i].transform;
+                _boneTransforms[i].localScale = Vector3.one; // Formerly reset every frame.
+                var parent = _model.Bones[i].ParentIndex;
+                // Matches AttachParentsForBone: invalid parents hang off the model root.
+                _boneParents[i] = parent >= 0 && parent < _bones.Length ? parent : -1;
             }
         }
 
         private void UpdateMesh(double poseTime)
         {
-            if (_motionPlayer == null || _model == null)
+            ApplyMaterialOpacity(_materials, poseTime);
+            if (_model == null)
             {
                 return;
             }
-            _motionPlayer.CalculateMorphVertexOffset(_model, poseTime, _morphVertexCache);
+            var changed = _motionPlayer != null && _motionPlayer.CalculateMorphVertexOffsetIfChanged(_model, poseTime, _morphVertexCache);
+            if (_uvMorphUpdater != null) _uvMorphUpdater.Update(_uvMotion, poseTime);
+            if (!changed && _sdefSkinning == null) return;
 
             var verticesLength = _model.Vertices.Length;
             var modelVertices = _model.Vertices;
-            for (var i = 0; i < verticesLength; ++i)
+            for (var i = 0; changed && i < verticesLength; ++i)
             {
                 _morphVertexCache[i] = modelVertices[i].Coordinate + _morphVertexCache[i];
             }
 
-            RefreshMeshByMorphVertexCache();
+            if (_sdefSkinning != null) _sdefSkinning.Update(_morphVertexCache, changed, EnableSdef);
+            else RefreshMeshByMorphVertexCache();
         }
+
+        private void ApplyMaterialOpacity(UnityEngine.Material[] materials, double time)
+        {
+            if (_materialOpacityMorph == null || !_materialOpacityMorph.HasMaterialMorphs || materials == null) return;
+            if (!_materialOpacityMorph.EvaluateIfChanged(_poseOnlyMorphs ? null : _motion, time, !ReferenceEquals(_appliedAlphaFor, materials))) return;
+            _appliedAlphaFor = materials;
+            for (var i = 0; i < materials.Length; i++)
+            {
+                if (!_materialOpacityMorph.MaterialAffected[i]) continue;
+                var alpha = _materialOpacityMorph.Alpha[i];
+                var state = _materialOpacityMorph.Values[i];
+                var material = materials[i];
+                var diffuse = state.Diffuse; diffuse.w = alpha.x;
+                material.SetColor("_Color", diffuse);
+                material.SetColor("_AmbColor", state.Ambient);
+                material.SetColor("_SpecularColor", state.Specular);
+                material.SetFloat("_Shininess", state.Shininess);
+                material.SetFloat("_OutlineWidth", state.EdgeSize);
+                material.SetFloat(OpacityId, alpha.x);
+                Color edge = state.EdgeColor;
+                edge.a = alpha.y;
+                material.SetColor(OutlineColorId, edge);
+                var mul = _materialOpacityMorph.Multipliers[i]; var add = _materialOpacityMorph.Additions[i];
+                material.SetVector("_TextureMul", mul.Texture); material.SetVector("_TextureAdd", add.Texture);
+                material.SetVector("_SphereTextureMul", mul.SubTexture); material.SetVector("_SphereTextureAdd", add.SubTexture);
+                material.SetVector("_ToonTextureMul", mul.ToonTexture); material.SetVector("_ToonTextureAdd", add.ToonTexture);
+            }
+        }
+
+        private UnityEngine.Material[] _appliedAlphaFor;
 
         private void RefreshMeshByMorphVertexCache()
         {
@@ -697,6 +814,9 @@ namespace LibMMD.Unity3D
 
         private void ResetMesh()
         {
+            ApplyMaterialOpacity(_materials, 0);
+            if (_uvMorphUpdater != null) _uvMorphUpdater.Update(null, 0, true);
+            if (_motionPlayer != null) _motionPlayer.InvalidateVertexMorphCache();
             var verticesLength = _model.Vertices.Length;
             var modelVertices = _model.Vertices;
             for (var i = 0; i < verticesLength; ++i)
@@ -704,17 +824,22 @@ namespace LibMMD.Unity3D
                 _morphVertexCache[i] = modelVertices[i].Coordinate;
             }
 
-            RefreshMeshByMorphVertexCache();
+            if (_sdefSkinning != null) _sdefSkinning.Update(_morphVertexCache, true, EnableSdef);
+            else RefreshMeshByMorphVertexCache();
         }
 
         private void InitMesh()
         {
             var verts = _model.Vertices.Select(x => x.Coordinate).ToArray();
             var normals = _model.Vertices.Select(x => x.Normal).ToArray();
+            // PMX edge scale (PMD edge enable) is independent of the material's
+            // outline width. Keep it per vertex, including through mesh splits.
+            var edgeColors = _model.Vertices.Select(x => new Color(1, 1, 1, x.EdgeScale)).ToArray();
             if (Mesh != null)
             {
                 Mesh.vertices = verts;
                 Mesh.normals = normals;
+                Mesh.colors = edgeColors;
                 Mesh.RecalculateBounds();
             }
             else
@@ -725,6 +850,7 @@ namespace LibMMD.Unity3D
                     var indexes = _partIndexes[i];
                     partMesh.vertices = PickupVecs3(verts, indexes);
                     partMesh.normals = PickupVecs3(normals, indexes);
+                    partMesh.colors = indexes.Select(index => edgeColors[index]).ToArray();
                     partMesh.boneWeights = PickupBoneWeight(_model.Vertices, indexes);
                     partMesh.RecalculateBounds();
                 }
@@ -755,19 +881,17 @@ namespace LibMMD.Unity3D
             return ret;
         }
 
-        private static Vector2[] PickupUv(float[] uv, List<int> indexes)
-        {
-            var ret = new Vector2[indexes.Count];
-            for (var i = 0; i < indexes.Count; i++)
-            {
-                var iCoord = indexes[i] * 2;
-                ret[i] = new Vector2(uv[iCoord], 1.0f - uv[iCoord + 1]);
-            }
-            return ret;
-        }
-
         private void Release()
         {
+            _sdefSkinning = null;
+            _uvMorphUpdater = null;
+            _uvMotion = null;
+            StopBonePoseCalculation();
+            if (_physicsReactor != null)
+            {
+                _physicsReactor.Dispose();
+                _physicsReactor = null;
+            }
             if (_materialLoader != null)
             {
                 _materialLoader.Dispose();
@@ -780,7 +904,6 @@ namespace LibMMD.Unity3D
                 _bonePoseFileStorage = null;
             }
 
-            StopBonePoseCalculation();
         }
 
         public void ResetMotion()
@@ -796,15 +919,55 @@ namespace LibMMD.Unity3D
             _poser.PrePhysicsPosing();
             _physicsReactor.Reset();
             _poser.PostPhysicsPosing();
-            StartBonePoseCalculation(0.0, 1.0f / PhysicsFps);
-            UpdateMesh(_playTime);
             UpdateBones();
+            UpdateMesh(_playTime);
+            StartBonePoseCalculation(0.0, 1.0f / PhysicsFps);
             //_poser.Deform();
         }
 
         public double GetMotionPos()
         {
             return _playTime;
+        }
+
+        private bool _timelinePhysicsActive;
+        private double _timelineLastTime;
+
+        // Explicit-time evaluation for Timeline. No autonomous clock or background
+        // worker: scrubbing is deterministic, physics advances only during playback.
+        public bool EvaluateMotionAt(double time, bool simulatePhysics = false)
+        {
+            if (_motionPlayer == null || double.IsNaN(time) || double.IsInfinity(time)) return false;
+            Playing = false;
+            StopBonePoseCalculation();
+            time = Math.Max(0, time);
+            var delta = time - _timelineLastTime;
+            if (simulatePhysics && _timelinePhysicsActive && Math.Abs(delta) < 1e-9) return true;
+            if (simulatePhysics && _timelinePhysicsActive && delta > 0 && delta <= .1)
+            {
+                var steps = Math.Max(1, Math.Min(24, (int)Math.Ceiling(delta * Math.Max(1, PhysicsFps))));
+                var step = (float)(delta / steps);
+                for (var i = 1; i <= steps; i++)
+                {
+                    _motionPlayer.SeekTime(_timelineLastTime + delta * i / steps);
+                    _poser.PrePhysicsPosing();
+                    _physicsReactor.React(step, 2, step);
+                    _poser.PostPhysicsPosing();
+                }
+            }
+            else
+            {
+                _motionPlayer.SeekTime(time);
+                _poser.PrePhysicsPosing();
+                _physicsReactor.Reset();
+                _poser.PostPhysicsPosing();
+            }
+            _timelineLastTime = _playTime = time;
+            _timelinePhysicsActive = simulatePhysics;
+            _mediaClock.Reset();
+            UpdateBones();
+            UpdateMesh(time);
+            return true;
         }
 
         public void SetMotionPos(double pos)
@@ -816,7 +979,9 @@ namespace LibMMD.Unity3D
             _poser.PrePhysicsPosing();
             _physicsReactor.Reset();
             _poser.PostPhysicsPosing();
-            StartBonePoseCalculation(0.0, 1.0f / PhysicsFps);
+            UpdateBones();
+            UpdateMesh(_playTime);
+            StartBonePoseCalculation(_playTime, 1.0f / PhysicsFps);
             //_poser.Deform();
         }
 
@@ -908,6 +1073,10 @@ namespace LibMMD.Unity3D
             mesh.bindposes = bindposes;
             smr.sharedMesh = mesh;
             smr.bones = _bones.Select(x => x.transform).ToArray();
+            smr.rootBone = _boneRootGameObject.transform;
+            // Runtime VMD/physics poses can leave the rest mesh's bounds.
+            // Keep skinning and bounds updating even after the mesh leaves view.
+            smr.updateWhenOffscreen = true;
             if (fillMaterials)
             {
                 smr.materials = _materials;
@@ -1301,20 +1470,13 @@ namespace LibMMD.Unity3D
             }
         }
         
-        private void ReorderRender(UnityEngine.Material[] materials) {
-            if (materials.Length == 0) {
-                return;
-            }
-            var order = new UnityEngine.Material[materials.Length];
-            Array.Copy (materials, order, materials.Length);
-            order.OrderBy (mat => mat.renderQueue);
+        private static void ReorderRender(UnityEngine.Material[] materials) {
+            // PMX material order defines the layering of facial overlays, eyes,
+            // and hair. Equal queues let Unity reorder these submeshes.
             var lastQueue = int.MinValue;
-            foreach (var mat in order) {
-                if (lastQueue >= mat.renderQueue) {
-                    mat.renderQueue = lastQueue++;
-                } else {
-                    lastQueue = mat.renderQueue;
-                }
+            foreach (var mat in materials) {
+                lastQueue = Math.Max(mat.renderQueue, lastQueue + 1);
+                mat.renderQueue = lastQueue;
             }
         }
     }

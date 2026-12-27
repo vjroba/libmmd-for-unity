@@ -24,6 +24,7 @@ sampler2D _MainTex;
 sampler2D _ToonTex;
 sampler2D _SphereAddTex;
 sampler2D _SphereMulTex;
+#include "MmdMaterialTextureMorph.cginc"
 
 struct EditorSurfaceOutput
 {
@@ -50,6 +51,7 @@ inline half4 LightingMMD (EditorSurfaceOutput s, half3 lightDir, half3 viewDir, 
     float lightStrength = dot(lightDir, s.Normal) * 0.5 + 0.5;
     #endif
 	float4 toon = tex2D( _ToonTex, float2( specularStrength, lightStrength ) );
+    if (_ToonMorphEnabled > .5) toon.rgb = MmdMorphTextureColor(toon.rgb, _ToonTextureMul, _ToonTextureAdd);
 	// Output
 	float4 color = saturate( _AmbColor + ( _Color * _LightColor0 ) );
 	color *= s.Custom;
@@ -75,12 +77,18 @@ void surf (Input IN, inout EditorSurfaceOutput o)
 	// Diffuse Map
 	float2 uv_coord = float2( IN.uv_MainTex.x, IN.uv_MainTex.y );
 	float4 tex_color = tex2D( _MainTex, uv_coord );
+    if (_MainMorphEnabled > .5) tex_color.rgb = MmdMorphTextureColor(tex_color.rgb, _TextureMul, _TextureAdd);
 	// Sphere Map
-	//float3 viewNormal = normalize( mul( UNITY_MATRIX_MV, float4(normalize(o.Normal), 0.0) ).xyz );//部分机型上这个不支持
-	float3 viewNormal = normalize(UnityObjectToViewPos(normalize(o.Normal)) - UnityObjectToViewPos(float3(0.0,0.0,0.0)));
+	// Transform a direction directly. Subtracting two view-space positions
+	// loses the normal at small model scales or large camera distances.
+	float3 viewNormal = normalize(mul((float3x3)UNITY_MATRIX_MV, o.Normal));
 	float2 sphereUv = viewNormal.xy * 0.5 + 0.5;
 	float4 sphereAdd = tex2D( _SphereAddTex, sphereUv );
 	float4 sphereMul = tex2D( _SphereMulTex, sphereUv );
+    if (_SphereMorphMode > 1.5 && _SphereMorphMode < 2.5)
+        sphereAdd.rgb = MmdMorphTextureColor(sphereAdd.rgb, _SphereTextureMul, _SphereTextureAdd);
+    if (_SphereMorphMode > .5 && _SphereMorphMode < 1.5)
+        sphereMul.rgb = MmdMorphTextureColor(sphereMul.rgb, _SphereTextureMul, _SphereTextureAdd);
 	
 	// Output
 	o.Custom  = tex_color; // DiffuseTex   Default:White

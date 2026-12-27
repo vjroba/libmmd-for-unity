@@ -1,3 +1,13 @@
+## Fork snapshot
+
+Test target: Unity 2022.3.62f3, Built-in Render Pipeline.
+
+This snapshot includes VMD IK switches, physics cleanup, smoother playback,
+SDEF, UV and material morphs, transparency fixes, and Timeline tracks.
+The bundled shaders do not yet render PMX additional-UV subtextures.
+
+This snapshot is provided as-is. Maintenance and individual support are not scheduled.
+
 # Libmmd-for-Unity
 
 Libmmd-for-Unity is a Unity version of [libmmd](https://github.com/itsuhane/libmmd), which is for loading mikumikudance files at **runtime** in Unity 3D.

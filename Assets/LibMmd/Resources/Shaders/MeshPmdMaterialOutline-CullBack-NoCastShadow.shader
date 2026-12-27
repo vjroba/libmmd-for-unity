@@ -29,6 +29,15 @@ Shader "MMD/PMDMaterial-with-Outline-CullBack-NoCastShadow"
 		_ToonTex("トゥーン", 2D) = "white" {}
 		_SphereAddTex("スフィア（加算）", 2D) = "black" {}
 		_SphereMulTex("スフィア（乗算）", 2D) = "white" {}
+        _TextureMul("Texture morph multiply", Vector) = (1,1,1,1)
+        _TextureAdd("Texture morph add", Vector) = (0,0,0,0)
+        _SphereTextureMul("Sphere morph multiply", Vector) = (1,1,1,1)
+        _SphereTextureAdd("Sphere morph add", Vector) = (0,0,0,0)
+        _ToonTextureMul("Toon morph multiply", Vector) = (1,1,1,1)
+        _ToonTextureAdd("Toon morph add", Vector) = (0,0,0,0)
+        _MainMorphEnabled("Main texture morph enabled", Float) = 1
+        _ToonMorphEnabled("Toon texture morph enabled", Float) = 1
+        _SphereMorphMode("Sphere morph mode", Float) = 0
 	}
 
 	SubShader
