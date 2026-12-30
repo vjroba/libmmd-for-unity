@@ -47,7 +47,8 @@ Shader "MMD/Transparent/PMDMaterial"
 			"Queue" = "Geometry+2"
 			"RenderType" = "Transparent"
 		}
-		// Write depth after both sides have contributed color and alpha.
+		// Let covered front faces occlude rear layers of the same material.
+		UsePass "Hidden/LibMMD/TransparentAlpha/DEPTH_CULLBACK"
 		
 		// Surface Shader
 		Cull Front
