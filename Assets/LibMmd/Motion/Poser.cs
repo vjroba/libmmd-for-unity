@@ -262,7 +262,9 @@ namespace LibMMD.Motion
                 image.TotalRotation = image.IkRotation * image.TotalRotation;
             }
 
-            UpdateLocalMatrix(image);
+            // Later IK bones can depend on this bone's inherited transform.
+            if (image.HasAppend) UpdateBoneAppendTransform(index);
+            else UpdateLocalMatrix(image);
 
             if (!image.HasIk || !image.IkEnabled) return;
             var ikLinkNum = image.IkLinks.Length;
@@ -493,10 +495,6 @@ namespace LibMMD.Motion
             foreach (var index in indexList)
             {
                 UpdateBoneSelfTransform(index);
-            }
-            foreach (var index in indexList)
-            {
-                UpdateBoneAppendTransform(index);
             }
             foreach (var index in indexList)
             {
